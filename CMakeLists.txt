@@ -33,7 +33,7 @@ FetchContent_Declare(
 )
 
 FetchContent_MakeAvailable(juce signalsmith-linear)
-FetchContent_Populate(signalsmith_stretch)
+FetchContent_MakeAvailable(signalsmith_stretch)
 
 add_library(signalsmith_stretch_headers INTERFACE)
 target_include_directories(signalsmith_stretch_headers INTERFACE "${signalsmith_stretch_SOURCE_DIR}")
@@ -59,6 +59,9 @@ target_sources(CamShift PRIVATE
     Source/PluginProcessor.h
     Source/PluginEditor.cpp
     Source/PluginEditor.h
+    Source/Engine/CamelotMap.h
+    Source/Engine/KeyDetector.cpp
+    Source/Engine/KeyDetector.h
     Source/UI/CamShiftLookAndFeel.h
     Source/UI/HintBar.h
     Source/UI/WaveformView.cpp
@@ -83,3 +86,13 @@ target_link_libraries(CamShift PRIVATE
 )
 
 enable_testing()
+
+add_executable(CamShiftDspTests
+    Tests/DspTests.cpp
+    Source/Engine/KeyDetector.cpp
+    Source/Engine/KeyDetector.h
+    Source/Engine/CamelotMap.h
+)
+target_include_directories(CamShiftDspTests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/Source")
+target_link_libraries(CamShiftDspTests PRIVATE juce::juce_dsp juce::juce_audio_basics juce::juce_core)
+add_test(NAME CamShiftDspTests COMMAND CamShiftDspTests)

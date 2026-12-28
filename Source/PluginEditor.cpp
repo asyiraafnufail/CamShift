@@ -1,19 +1,10 @@
 #include "PluginEditor.h"
+#include "Engine/CamelotMap.h"
 
-#include <array>
 #include <cmath>
 
 namespace
 {
-    constexpr std::array<const char*, 24> kCamelotKeyLabels = {
-        "1A . Ab Min", "2A . Eb Min", "3A . Bb Min", "4A . F Min",
-        "5A . C Min",  "6A . G Min",  "7A . D Min",  "8A . A Min",
-        "9A . E Min",  "10A . B Min", "11A . F# Min","12A . Db Min",
-        "1B . B Maj",  "2B . F# Maj", "3B . Db Maj", "4B . Ab Maj",
-        "5B . Eb Maj", "6B . Bb Maj", "7B . F Maj",  "8B . C Maj",
-        "9B . G Maj",  "10B . D Maj", "11B . A Maj", "12B . E Maj"
-    };
-
     juce::String formatSigned (float value, int decimals, const juce::String& unit)
     {
         const bool isZero = std::abs (value) < 0.05f;
@@ -28,6 +19,7 @@ CamShiftAudioProcessorEditor::CamShiftAudioProcessorEditor (CamShiftAudioProcess
 {
     setLookAndFeel (&lookAndFeel);
     setWantsKeyboardFocus (true);
+    audioProcessor.addChangeListener (this);
 
     // Header
     titleLabel.setText ("CAMSHIFT", juce::dontSendNotification);
@@ -49,30 +41,54 @@ CamShiftAudioProcessorEditor::CamShiftAudioProcessorEditor (CamShiftAudioProcess
     // Waveform
     waveformView.onFileDropped = [this] (const juce::File& file)
     {
-        hintBar.setHint ("Selected: " + file.getFileName() + " (analysis added in Milestone 2).");
+        audioProcessor.loadAudioFile (file);
+    };
+    waveformView.onTrimChanged = [this] (float inNorm, float outNorm)
+    {
+        pendingTrimIn = inNorm;
+        pendingTrimOut = outNorm;
+        startTimer (150);
     };
     addAndMakeVisible (waveformView);
 
-    // Key Readout Bar
-    detectedLabel.setText ("DETECTED: --", juce::dontSendNotification);
-    detectedLabel.setFont (CamShiftLookAndFeel::makeMonoFont (13.0f, true));
-    detectedLabel.setColour (juce::Label::textColourId, CamShiftColors::textPrimary);
-    addAndMakeVisible (detectedLabel);
+    // Key Readout Bar (Row 1: Detected + clickable alternatives)
+    detectedKeyButton.setMouseCursor (juce::MouseCursor::PointingHandCursor);
+    detectedKeyButton.setWantsKeyboardFocus (true);
+    detectedKeyButton.onClick = [this] { openManualKeyMenu(); };
+    addAndMakeVisible (detectedKeyButton);
 
-    altCandidatesLabel.setText ("Alt: --", juce::dontSendNotification);
-    altCandidatesLabel.setFont (CamShiftLookAndFeel::makeMonoFont (11.5f, false));
-    altCandidatesLabel.setColour (juce::Label::textColourId, CamShiftColors::textSecondary);
-    addAndMakeVisible (altCandidatesLabel);
+    altPrefixLabel.setText ("Alt:", juce::dontSendNotification);
+    altPrefixLabel.setFont (CamShiftLookAndFeel::makeMonoFont (11.0f, false));
+    altPrefixLabel.setColour (juce::Label::textColourId, CamShiftColors::textSecondary);
+    addAndMakeVisible (altPrefixLabel);
 
+    auto configureAltBtn = [this] (juce::TextButton& btn, int& keySlot)
+    {
+        btn.setMouseCursor (juce::MouseCursor::PointingHandCursor);
+        btn.setWantsKeyboardFocus (true);
+        btn.setEnabled (false);
+        btn.setButtonText ("--");
+        btn.onClick = [this, &keySlot]
+        {
+            if (keySlot >= 0)
+                audioProcessor.setManualDetectedKey (keySlot);
+        };
+        addAndMakeVisible (btn);
+    };
+    configureAltBtn (altButton1, altKeyIndex1);
+    configureAltBtn (altButton2, altKeyIndex2);
+
+    // Key Readout Bar (Row 2: Target + Shift + Flip Octave)
     targetTitleLabel.setText ("TARGET:", juce::dontSendNotification);
     targetTitleLabel.setFont (CamShiftLookAndFeel::makeUiFont (11.5f, true));
     targetTitleLabel.setColour (juce::Label::textColourId, CamShiftColors::textSecondary);
     addAndMakeVisible (targetTitleLabel);
 
-    for (int i = 0; i < static_cast<int> (kCamelotKeyLabels.size()); ++i)
-        targetKeyBox.addItem (kCamelotKeyLabels[static_cast<size_t> (i)], i + 1);
+    for (const auto& info : CamShift::kKeys)
+        targetKeyBox.addItem (info.comboLabel, info.index + 1);
     targetKeyBox.setMouseCursor (juce::MouseCursor::PointingHandCursor);
     targetKeyBox.setWantsKeyboardFocus (true);
+    targetKeyBox.onChange = [this] { updateShiftReadout(); };
     addAndMakeVisible (targetKeyBox);
 
     shiftReadoutLabel.setText ("SHIFT: 0 st (0 ct)", juce::dontSendNotification);
@@ -84,6 +100,7 @@ CamShiftAudioProcessorEditor::CamShiftAudioProcessorEditor (CamShiftAudioProcess
     flipOctaveButton.setClickingTogglesState (true);
     flipOctaveButton.setMouseCursor (juce::MouseCursor::PointingHandCursor);
     flipOctaveButton.setWantsKeyboardFocus (true);
+    flipOctaveButton.onClick = [this] { updateShiftReadout(); };
     addAndMakeVisible (flipOctaveButton);
 
     // Controls Row
@@ -187,13 +204,14 @@ CamShiftAudioProcessorEditor::CamShiftAudioProcessorEditor (CamShiftAudioProcess
                                 juce::dontSendNotification);
     abButton.setButtonText (abButton.getToggleState() ? "A/B: Shifted" : "A/B: Original");
     updateModeState();
-    updateShiftReadout();
+    syncFromProcessor();
 
     // Hover hints (bilingual EN | ID)
     attachHint (loadFileButton, "Open an audio file from disk. | Buka file audio dari komputer.");
     attachHint (waveformView, "Drag In/Out markers to trim analysis & export range. | Geser marker In/Out untuk memotong area analisis & ekspor.");
-    attachHint (detectedLabel, "Click detected key or alternatives to override manually. | Klik key utama atau kandidat alternatif untuk koreksi manual.");
-    attachHint (altCandidatesLabel, "Click detected key or alternatives to override manually. | Klik key utama atau kandidat alternatif untuk koreksi manual.");
+    attachHint (detectedKeyButton, "Click detected key or alternatives to override manually. | Klik key utama atau kandidat alternatif untuk koreksi manual.");
+    attachHint (altButton1, "Click detected key or alternatives to override manually. | Klik key utama atau kandidat alternatif untuk koreksi manual.");
+    attachHint (altButton2, "Click detected key or alternatives to override manually. | Klik key utama atau kandidat alternatif untuk koreksi manual.");
     attachHint (targetKeyBox, "Choose target key or Camelot code. | Pilih kunci nada atau kode Camelot tujuan.");
     attachHint (flipOctaveButton, "Switch between shortest shift up or down. | Balik arah geser nada ke atas atau bawah.");
     attachHint (vocalModeButton, "Vocal locks formant; Instrument preserves transients. | Vocal mengunci karakter suara; Instrument menjaga transien.");
@@ -209,7 +227,20 @@ CamShiftAudioProcessorEditor::CamShiftAudioProcessorEditor (CamShiftAudioProcess
 
 CamShiftAudioProcessorEditor::~CamShiftAudioProcessorEditor()
 {
+    stopTimer();
+    audioProcessor.removeChangeListener (this);
     setLookAndFeel (nullptr);
+}
+
+void CamShiftAudioProcessorEditor::changeListenerCallback (juce::ChangeBroadcaster*)
+{
+    syncFromProcessor();
+}
+
+void CamShiftAudioProcessorEditor::timerCallback()
+{
+    stopTimer();
+    audioProcessor.setTrimRange (pendingTrimIn, pendingTrimOut);
 }
 
 void CamShiftAudioProcessorEditor::attachHint (juce::Component& comp, const juce::String& text)
@@ -217,6 +248,114 @@ void CamShiftAudioProcessorEditor::attachHint (juce::Component& comp, const juce
     auto listener = std::make_unique<HoverHintListener> (hintBar, text);
     comp.addMouseListener (listener.get(), false);
     hintListeners.push_back (std::move (listener));
+}
+
+void CamShiftAudioProcessorEditor::syncFromProcessor()
+{
+    const auto st = audioProcessor.getStatus();
+    switch (st)
+    {
+        case CamShiftAudioProcessor::Status::Idle:
+            statusLabel.setText ("STATUS: IDLE", juce::dontSendNotification);
+            statusLabel.setColour (juce::Label::textColourId, CamShiftColors::textSecondary);
+            break;
+        case CamShiftAudioProcessor::Status::Analyzing:
+            statusLabel.setText ("STATUS: ANALYZING", juce::dontSendNotification);
+            statusLabel.setColour (juce::Label::textColourId, CamShiftColors::statusBusy);
+            break;
+        case CamShiftAudioProcessor::Status::Rendering:
+            statusLabel.setText ("STATUS: RENDERING", juce::dontSendNotification);
+            statusLabel.setColour (juce::Label::textColourId, CamShiftColors::statusBusy);
+            break;
+        case CamShiftAudioProcessor::Status::Ready:
+            statusLabel.setText ("STATUS: READY", juce::dontSendNotification);
+            statusLabel.setColour (juce::Label::textColourId, CamShiftColors::accentPrimary);
+            break;
+        case CamShiftAudioProcessor::Status::Error:
+            statusLabel.setText ("STATUS: ERROR", juce::dontSendNotification);
+            statusLabel.setColour (juce::Label::textColourId, CamShiftColors::statusError);
+            hintBar.setHint (audioProcessor.getErrorMessage());
+            break;
+    }
+
+    auto buf = audioProcessor.getSourceBuffer();
+    if (buf != lastDisplayedBuffer)
+    {
+        lastDisplayedBuffer = buf;
+        waveformView.setAudioData (buf,
+                                   audioProcessor.getSourceFileName(),
+                                   audioProcessor.getOriginalSampleRate(),
+                                   audioProcessor.getDurationSeconds());
+        waveformView.setTrimRange (audioProcessor.getTrimInNorm(), audioProcessor.getTrimOutNorm());
+    }
+
+    const auto keyRes = audioProcessor.getKeyDetectionResult();
+    const int activeKey = audioProcessor.getActiveDetectedKeyIndex();
+    const bool manual = audioProcessor.isDetectedKeyManual();
+
+    if (activeKey >= 0)
+    {
+        const auto& info = CamShift::getKeyInfo (activeKey);
+        if (manual)
+        {
+            detectedKeyButton.setButtonText (juce::String ("DETECTED: ") + info.keyName
+                                             + " (" + info.camelotCode + ")  MAN");
+        }
+        else if (keyRes.valid)
+        {
+            detectedKeyButton.setButtonText (juce::String ("DETECTED: ") + info.keyName
+                                             + " (" + info.camelotCode + ")  "
+                                             + juce::String (keyRes.top3[0].confidencePercent) + "%");
+        }
+        else
+        {
+            detectedKeyButton.setButtonText (juce::String ("DETECTED: ") + info.keyName
+                                             + " (" + info.camelotCode + ")");
+        }
+    }
+    else
+    {
+        detectedKeyButton.setButtonText ("DETECTED: --");
+    }
+
+    auto updateAlt = [] (juce::TextButton& btn, int& slot, const CamShift::KeyCandidate& cand, bool valid)
+    {
+        if (valid && cand.keyIndex >= 0)
+        {
+            const auto& info = CamShift::getKeyInfo (cand.keyIndex);
+            slot = cand.keyIndex;
+            btn.setButtonText (juce::String (info.keyName) + " (" + info.camelotCode + ") "
+                               + juce::String (cand.confidencePercent) + "%");
+            btn.setEnabled (true);
+        }
+        else
+        {
+            slot = -1;
+            btn.setButtonText ("--");
+            btn.setEnabled (false);
+        }
+    };
+
+    updateAlt (altButton1, altKeyIndex1, keyRes.top3[1], keyRes.valid);
+    updateAlt (altButton2, altKeyIndex2, keyRes.top3[2], keyRes.valid);
+
+    updateShiftReadout();
+}
+
+void CamShiftAudioProcessorEditor::openManualKeyMenu()
+{
+    juce::PopupMenu menu;
+    const int current = audioProcessor.getActiveDetectedKeyIndex();
+
+    for (const auto& info : CamShift::kKeys)
+        menu.addItem (info.index + 1, info.comboLabel, true, info.index == current);
+
+    menu.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&detectedKeyButton),
+                        [this] (int result)
+                        {
+                            if (result > 0)
+                                audioProcessor.setManualDetectedKey (result - 1);
+                        });
 }
 
 void CamShiftAudioProcessorEditor::updateModeState()
@@ -238,8 +377,12 @@ void CamShiftAudioProcessorEditor::updateModeState()
 
 void CamShiftAudioProcessorEditor::updateShiftReadout()
 {
-    const int fineCt = static_cast<int> (std::round (fineTuneSlider.getValue()));
-    shiftReadoutLabel.setText ("SHIFT: 0 st (" + juce::String (fineCt) + " ct)",
+    const int st = audioProcessor.getActiveSemitoneShift();
+    const int totalCt = static_cast<int> (std::round (audioProcessor.getTotalCentsShift()));
+    const juce::String stSign = (st > 0) ? "+" : "";
+    const juce::String ctSign = (totalCt > 0) ? "+" : "";
+    shiftReadoutLabel.setText ("SHIFT: " + stSign + juce::String (st) + " st ("
+                               + ctSign + juce::String (totalCt) + " ct)",
                                juce::dontSendNotification);
 }
 
@@ -257,7 +400,7 @@ void CamShiftAudioProcessorEditor::openFileChooser()
     {
         const auto file = chooser.getResult();
         if (file.existsAsFile())
-            hintBar.setHint ("Selected: " + file.getFileName() + " (analysis added in Milestone 2).");
+            audioProcessor.loadAudioFile (file);
     });
 }
 
@@ -288,7 +431,7 @@ void CamShiftAudioProcessorEditor::resized()
     // 1. Header (0..44)
     auto header = getLocalBounds().removeFromTop (44).reduced (padX, 8);
     titleLabel.setBounds (header.removeFromLeft (140));
-    statusLabel.setBounds (header.removeFromRight (130));
+    statusLabel.setBounds (header.removeFromRight (150));
     header.removeFromRight (12);
     loadFileButton.setBounds (header.removeFromRight (96));
 
@@ -299,8 +442,12 @@ void CamShiftAudioProcessorEditor::resized()
     // 3. Key Readout Bar (209..277, height 68)
     auto keyBar = juce::Rectangle<int> (0, 209, getWidth(), 68).reduced (padX, 8);
     auto row1 = keyBar.removeFromTop (24);
-    detectedLabel.setBounds (row1.removeFromLeft (220));
-    altCandidatesLabel.setBounds (row1);
+    detectedKeyButton.setBounds (row1.removeFromLeft (236));
+    row1.removeFromLeft (16);
+    altPrefixLabel.setBounds (row1.removeFromLeft (32));
+    altButton1.setBounds (row1.removeFromLeft (160));
+    row1.removeFromLeft (8);
+    altButton2.setBounds (row1.removeFromLeft (160));
 
     keyBar.removeFromTop (4);
     auto row2 = keyBar;

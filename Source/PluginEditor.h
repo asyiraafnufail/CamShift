@@ -10,7 +10,9 @@
 #include "UI/HintBar.h"
 #include "UI/WaveformView.h"
 
-class CamShiftAudioProcessorEditor : public juce::AudioProcessorEditor
+class CamShiftAudioProcessorEditor : public juce::AudioProcessorEditor,
+                                     public juce::ChangeListener,
+                                     private juce::Timer
 {
 public:
     explicit CamShiftAudioProcessorEditor (CamShiftAudioProcessor&);
@@ -18,12 +20,16 @@ public:
 
     void paint (juce::Graphics&) override;
     void resized() override;
+    void changeListenerCallback (juce::ChangeBroadcaster* source) override;
 
 private:
+    void timerCallback() override;
     void attachHint (juce::Component& comp, const juce::String& text);
+    void syncFromProcessor();
     void updateModeState();
     void updateShiftReadout();
     void openFileChooser();
+    void openManualKeyMenu();
 
     CamShiftAudioProcessor& audioProcessor;
     CamShiftLookAndFeel lookAndFeel;
@@ -37,8 +43,13 @@ private:
     WaveformView waveformView;
 
     // Key Readout Bar
-    juce::Label detectedLabel;
-    juce::Label altCandidatesLabel;
+    juce::TextButton detectedKeyButton { "DETECTED: --" };
+    juce::Label altPrefixLabel;
+    juce::TextButton altButton1;
+    juce::TextButton altButton2;
+    int altKeyIndex1 { -1 };
+    int altKeyIndex2 { -1 };
+
     juce::Label targetTitleLabel;
     juce::ComboBox targetKeyBox;
     juce::Label shiftReadoutLabel;
@@ -69,6 +80,10 @@ private:
     std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> abAttachment;
 
     std::unique_ptr<juce::FileChooser> fileChooser;
+    std::shared_ptr<const juce::AudioBuffer<float>> lastDisplayedBuffer;
+
+    float pendingTrimIn { 0.0f };
+    float pendingTrimOut { 1.0f };
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (CamShiftAudioProcessorEditor)
 };

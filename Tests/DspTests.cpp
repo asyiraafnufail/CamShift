@@ -168,6 +168,18 @@ int main()
     expect (fMajProgRes.top3[0].keyIndex == CamShift::findKeyIndex (5, true),
             "F Maj progression ranks 7B (F Maj) #1 over 7A (D Min)");
 
+    // Pop minor progression without F chord root: Bb -> C -> Am -> Dm
+    const auto popDMinProg = makeProgressionBuffer (sr, 1.0, {
+        { 34, 46, 50, 53, 58 }, // Bb
+        { 36, 48, 52, 55, 60 }, // C
+        { 33, 45, 48, 52, 57 }, // Am
+        { 38, 50, 53, 57, 62 }  // Dm
+    });
+    const auto popDMinRes = CamShift::KeyDetector::analyze (popDMinProg, sr, 0, popDMinProg.getNumSamples());
+    expect (popDMinRes.valid, "Pop D Min progression valid");
+    expect (popDMinRes.top3[0].keyIndex == CamShift::findKeyIndex (2, false),
+            "Pop D Min (Bb-C-Am-Dm) ranks 7A (D Min) #1 over 7B (F Maj)");
+
     // 5. Verify silence returns invalid
     juce::AudioBuffer<float> silent (2, 16384);
     silent.clear();

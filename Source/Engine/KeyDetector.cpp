@@ -96,11 +96,10 @@ namespace CamShift
         juce::dsp::WindowingFunction<float> window (kFftSize, juce::dsp::WindowingFunction<float>::hann);
         std::vector<float> fftData (static_cast<size_t> (2 * kFftSize), 0.0f);
 
-        std::array<double, 128> midiEnergySum {};
-        std::array<int, 128> midiHitCount {};
+        std::array<double, 12> totalChroma {};
         std::array<double, 12> bassChroma {};
-        double totalHarmonicEnergy = 0.0;
-        double totalBassEnergy = 0.0;
+        int activeFrames = 0;
+        int bassFrames = 0;
 
         const int numBins = kFftSize / 2;
         const double freqPerBin = sampleRate / static_cast<double> (kFftSize);
@@ -119,10 +118,15 @@ namespace CamShift
             window.multiplyWithWindowingTable (fftData.data(), kFftSize);
             fft.performFrequencyOnlyForwardTransform (fftData.data());
 
+            std::array<double, 128> frameMidiMag {};
+            double bestBassMag = 0.0;
+            int bestBassPc = -1;
+            double frameMaxMag = 0.0;
+
             for (int bin = 2; bin < numBins - 1; ++bin)
             {
                 const double c = static_cast<double> (fftData[static_cast<size_t> (bin)]);
-                if (c <= 1e-6)
+                if (c <= 1e-4)
                     continue;
 
                 const double l = static_cast<double> (fftData[static_cast<size_t> (bin - 1)]);
@@ -132,81 +136,87 @@ namespace CamShift
                 if (! (c > l && c >= r))
                     continue;
 
-                // Parabolic interpolation for sub-bin frequency accuracy (crucial in bass range)
+                // Parabolic interpolation for sub-bin frequency accuracy
                 const double denom = (l - 2.0 * c + r);
                 double delta = (std::abs (denom) > 1e-12) ? (0.5 * (l - r) / denom) : 0.0;
                 delta = std::clamp (delta, -0.5, 0.5);
 
                 const double freq = (static_cast<double> (bin) + delta) * freqPerBin;
-                if (freq < 55.0 || freq > 2100.0)
+                if (freq < 55.0 || freq > 1320.0)
                     continue;
 
                 const double midiFloat = 69.0 + 12.0 * std::log2 (freq / 440.0);
                 const int midiNote = static_cast<int> (std::round (midiFloat));
-                if (midiNote < 33 || midiNote > 96)
+                if (midiNote < 33 || midiNote > 88)
                     continue;
 
-                const double power = c * c;
                 const int pc = ((midiNote % 12) + 12) % 12;
 
-                if (freq >= 65.0)
+                // Keep only the strongest peak per MIDI note inside this frame
+                // (removes high-octave bin count bias without losing temporal duration)
+                if (freq >= 65.0 && midiNote >= 36 && midiNote <= 88)
                 {
-                    midiEnergySum[static_cast<size_t> (midiNote)] += power;
-                    midiHitCount[static_cast<size_t> (midiNote)] += 1;
-                    totalHarmonicEnergy += power;
+                    if (c > frameMidiMag[static_cast<size_t> (midiNote)])
+                        frameMidiMag[static_cast<size_t> (midiNote)] = c;
+                    if (c > frameMaxMag)
+                        frameMaxMag = c;
                 }
 
-                if (freq <= 220.0)
+                // Track dominant bass fundamental inside 55..200 Hz
+                if (freq <= 200.0 && c > bestBassMag)
                 {
-                    bassChroma[static_cast<size_t> (pc)] += power;
-                    totalBassEnergy += power;
+                    bestBassMag = c;
+                    bestBassPc = pc;
                 }
+            }
+
+            if (frameMaxMag > 1e-3)
+            {
+                std::array<double, 12> frameChroma {};
+                for (size_t m = 36; m <= 88; ++m)
+                {
+                    if (frameMidiMag[m] > 0.0)
+                    {
+                        const double normMag = frameMidiMag[m] / frameMaxMag;
+                        frameChroma[m % 12] += std::log1p (5.0 * normMag);
+                    }
+                }
+
+                double normSq = 0.0;
+                for (double v : frameChroma)
+                    normSq += v * v;
+
+                const double l2 = std::sqrt (normSq);
+                if (l2 > 1e-9)
+                {
+                    for (size_t pc = 0; pc < 12; ++pc)
+                        totalChroma[pc] += frameChroma[pc] / l2;
+                    ++activeFrames;
+                }
+            }
+
+            if (bestBassPc >= 0 && bestBassMag > frameMaxMag * 0.15)
+            {
+                bassChroma[static_cast<size_t> (bestBassPc)] += bestBassMag;
+                ++bassFrames;
             }
 
             pos += kHopSize;
         }
         while (pos + kFftSize <= segLen);
 
-        if (totalHarmonicEnergy <= 1e-12 && totalBassEnergy <= 1e-12)
+        if (activeFrames <= 0)
             return result;
 
-        // Per-MIDI-note averaging + log compression removes high-octave bin count bias
-        std::array<double, 12> chroma {};
-        double maxMidiMean = 0.0;
-        std::array<double, 128> midiMean {};
-        for (size_t m = 33; m <= 96; ++m)
-        {
-            if (midiHitCount[m] > 0)
-            {
-                midiMean[m] = midiEnergySum[m] / static_cast<double> (midiHitCount[m]);
-                if (midiMean[m] > maxMidiMean)
-                    maxMidiMean = midiMean[m];
-            }
-        }
-
-        if (maxMidiMean > 1e-12)
-        {
-            for (size_t m = 33; m <= 96; ++m)
-            {
-                if (midiMean[m] > 0.0)
-                {
-                    const double normEnergy = midiMean[m] / maxMidiMean;
-                    const double compressed = std::log1p (10.0 * normEnergy);
-                    chroma[m % 12] += compressed;
-                }
-            }
-        }
-
-        const double maxChroma = *std::max_element (chroma.begin(), chroma.end());
+        const double maxChroma = *std::max_element (totalChroma.begin(), totalChroma.end());
         if (maxChroma <= 1e-9)
             return result;
 
-        for (auto& v : chroma)
+        for (auto& v : totalChroma)
             v /= maxChroma;
 
-        // Normalize bass chromagram and compute adaptive weight (0 for vocal/no-bass stems)
         const double maxBass = *std::max_element (bassChroma.begin(), bassChroma.end());
-        const bool hasReliableBass = (maxBass > 1e-12) && (totalBassEnergy > totalHarmonicEnergy * 0.02);
+        const bool hasReliableBass = (maxBass > 1e-9) && (bassFrames >= std::max (1, activeFrames / 5));
         if (hasReliableBass)
         {
             for (auto& b : bassChroma)
@@ -225,15 +235,15 @@ namespace CamShift
         {
             const auto& info = kKeys[i];
             const auto& profile = info.isMajor ? kMajorProfile : kMinorProfile;
-            const double corr = pearsonCorrelation (chroma, profile, info.pitchClass);
+            const double corr = pearsonCorrelation (totalChroma, profile, info.pitchClass);
 
             double finalScore = corr;
             if (hasReliableBass)
             {
                 const double bassRoot = bassChroma[static_cast<size_t> (info.pitchClass)];
                 const double bassFifth = bassChroma[static_cast<size_t> ((info.pitchClass + 7) % 12)];
-                const double bassScore = 0.70 * bassRoot + 0.30 * bassFifth;
-                finalScore = 0.78 * corr + 0.22 * bassScore;
+                const double bassScore = 0.75 * bassRoot + 0.25 * bassFifth;
+                finalScore = 0.75 * corr + 0.25 * bassScore;
             }
 
             scores[i] = { info.index, finalScore, corr };

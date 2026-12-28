@@ -3,8 +3,12 @@
 
 #include <array>
 #include <cmath>
+#include <iomanip>
 #include <iostream>
+#include <memory>
+#include <string>
 #include <vector>
+#include <juce_audio_formats/juce_audio_formats.h>
 
 namespace
 {
@@ -93,10 +97,82 @@ namespace
                 return true;
         return false;
     }
+
+    int runAnalyzeCli (const juce::String& pathStr)
+    {
+        juce::File target (pathStr);
+        if (! target.exists())
+        {
+            std::cerr << "[ERROR] Path not found: " << pathStr.toStdString() << "\n";
+            return 2;
+        }
+
+        juce::Array<juce::File> files;
+        if (target.isDirectory())
+        {
+            target.findChildFiles (files, juce::File::findFiles, false, "*.flac;*.wav;*.mp3");
+            files.sort();
+        }
+        else
+        {
+            files.add (target);
+        }
+
+        juce::AudioFormatManager fm;
+        fm.registerBasicFormats();
+
+        std::cout << std::fixed << std::setprecision (3);
+        for (const auto& f : files)
+        {
+            std::unique_ptr<juce::AudioFormatReader> reader (fm.createReaderFor (f));
+            if (reader == nullptr || reader->lengthInSamples <= 0 || reader->sampleRate <= 0.0)
+            {
+                std::cout << f.getFileName().toStdString() << " => [UNREADABLE]\n";
+                continue;
+            }
+
+            const int64_t maxCap = static_cast<int64_t> (reader->sampleRate * 600.0);
+            const int numSamples = static_cast<int> (std::min<int64_t> (reader->lengthInSamples, maxCap));
+            juce::AudioBuffer<float> buf (2, numSamples);
+            buf.clear();
+            if (reader->numChannels == 1)
+            {
+                reader->read (&buf, 0, numSamples, 0, true, false);
+                buf.copyFrom (1, 0, buf, 0, 0, numSamples);
+            }
+            else
+            {
+                reader->read (&buf, 0, numSamples, 0, true, true);
+            }
+
+            const auto res = CamShift::KeyDetector::analyze (buf, reader->sampleRate, 0, numSamples);
+            std::cout << f.getFileName().toStdString() << " => ";
+            if (! res.valid)
+            {
+                std::cout << "[INVALID]\n";
+                continue;
+            }
+
+            for (size_t i = 0; i < 3; ++i)
+            {
+                const auto& c = res.top3[i];
+                const auto& info = CamShift::getKeyInfo (c.keyIndex);
+                if (i > 0)
+                    std::cout << " | ";
+                std::cout << "#" << (i + 1) << ": " << info.keyName
+                          << " (" << info.camelotCode << ") "
+                          << c.confidencePercent << "% (r=" << c.correlation << ")";
+            }
+            std::cout << "\n";
+        }
+        return 0;
+    }
 }
 
-int main()
+int main (int argc, char* argv[])
 {
+    if (argc >= 3 && std::string (argv[1]) == "--analyze")
+        return runAnalyzeCli (juce::String::fromUTF8 (argv[2]));
     // 1. Verify CamelotMap bijection & spot checks
     std::array<bool, 24> seen {};
     for (int i = 0; i < 24; ++i)

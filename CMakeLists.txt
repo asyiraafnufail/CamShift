@@ -94,5 +94,6 @@ add_executable(CamShiftDspTests
     Source/Engine/CamelotMap.h
 )
 target_include_directories(CamShiftDspTests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/Source")
-target_link_libraries(CamShiftDspTests PRIVATE juce::juce_dsp juce::juce_audio_basics juce::juce_core)
+target_compile_definitions(CamShiftDspTests PRIVATE JUCE_USE_MP3AUDIOFORMAT=1)
+target_link_libraries(CamShiftDspTests PRIVATE juce::juce_dsp juce::juce_audio_formats juce::juce_audio_basics juce::juce_core)
 add_test(NAME CamShiftDspTests COMMAND CamShiftDspTests)

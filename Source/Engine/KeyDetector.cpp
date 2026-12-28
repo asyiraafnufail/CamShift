@@ -243,7 +243,7 @@ namespace CamShift
                 const double bassRoot = bassChroma[static_cast<size_t> (info.pitchClass)];
                 const double bassFifth = bassChroma[static_cast<size_t> ((info.pitchClass + 7) % 12)];
                 const double bassScore = 0.75 * bassRoot + 0.25 * bassFifth;
-                finalScore = 0.75 * corr + 0.25 * bassScore;
+                finalScore = 0.96 * corr + 0.04 * bassScore;
             }
 
             scores[i] = { info.index, finalScore, corr };

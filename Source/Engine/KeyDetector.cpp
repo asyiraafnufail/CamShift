@@ -2,20 +2,20 @@
 #include "CamelotMap.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
-#include <numeric>
 #include <vector>
 #include <juce_dsp/juce_dsp.h>
 
 namespace
 {
-    // Krumhansl-Schmuckler tonal profiles (C..B)
+    // Shaath (Pop/EDM/DJ) tonal profiles (C..B) used in KeyFinder / Mixxx
     constexpr std::array<double, 12> kMajorProfile = {
-        6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88
+        6.6, 2.0, 3.5, 2.3, 4.6, 4.0, 2.5, 5.2, 2.4, 3.7, 2.3, 3.4
     };
 
     constexpr std::array<double, 12> kMinorProfile = {
-        6.33, 2.68, 3.52, 5.38, 2.60, 3.53, 2.54, 4.75, 3.98, 2.69, 3.34, 3.17
+        6.5, 2.7, 3.5, 5.4, 2.6, 3.5, 2.5, 5.2, 4.0, 2.7, 4.3, 3.2
     };
 
     double pearsonCorrelation (const std::array<double, 12>& x,
@@ -96,7 +96,12 @@ namespace CamShift
         juce::dsp::WindowingFunction<float> window (kFftSize, juce::dsp::WindowingFunction<float>::hann);
         std::vector<float> fftData (static_cast<size_t> (2 * kFftSize), 0.0f);
 
-        std::array<double, 12> chroma {};
+        std::array<double, 128> midiEnergySum {};
+        std::array<int, 128> midiHitCount {};
+        std::array<double, 12> bassChroma {};
+        double totalHarmonicEnergy = 0.0;
+        double totalBassEnergy = 0.0;
+
         const int numBins = kFftSize / 2;
         const double freqPerBin = sampleRate / static_cast<double> (kFftSize);
 
@@ -114,35 +119,104 @@ namespace CamShift
             window.multiplyWithWindowingTable (fftData.data(), kFftSize);
             fft.performFrequencyOnlyForwardTransform (fftData.data());
 
-            for (int bin = 1; bin < numBins; ++bin)
+            for (int bin = 2; bin < numBins - 1; ++bin)
             {
-                const double freq = static_cast<double> (bin) * freqPerBin;
-                if (freq < 55.0 || freq > 4186.0)
+                const double c = static_cast<double> (fftData[static_cast<size_t> (bin)]);
+                if (c <= 1e-6)
                     continue;
 
-                const double mag = static_cast<double> (fftData[static_cast<size_t> (bin)]);
-                if (mag <= 1e-6)
+                const double l = static_cast<double> (fftData[static_cast<size_t> (bin - 1)]);
+                const double r = static_cast<double> (fftData[static_cast<size_t> (bin + 1)]);
+
+                // Spectral peak picking suppresses broadband drum/hi-hat noise
+                if (! (c > l && c >= r))
                     continue;
 
-                const double midi = 69.0 + 12.0 * std::log2 (freq / 440.0);
-                const int pc = (static_cast<int> (std::round (midi)) % 12 + 12) % 12;
-                chroma[static_cast<size_t> (pc)] += mag;
+                // Parabolic interpolation for sub-bin frequency accuracy (crucial in bass range)
+                const double denom = (l - 2.0 * c + r);
+                double delta = (std::abs (denom) > 1e-12) ? (0.5 * (l - r) / denom) : 0.0;
+                delta = std::clamp (delta, -0.5, 0.5);
+
+                const double freq = (static_cast<double> (bin) + delta) * freqPerBin;
+                if (freq < 55.0 || freq > 2100.0)
+                    continue;
+
+                const double midiFloat = 69.0 + 12.0 * std::log2 (freq / 440.0);
+                const int midiNote = static_cast<int> (std::round (midiFloat));
+                if (midiNote < 33 || midiNote > 96)
+                    continue;
+
+                const double power = c * c;
+                const int pc = ((midiNote % 12) + 12) % 12;
+
+                if (freq >= 65.0)
+                {
+                    midiEnergySum[static_cast<size_t> (midiNote)] += power;
+                    midiHitCount[static_cast<size_t> (midiNote)] += 1;
+                    totalHarmonicEnergy += power;
+                }
+
+                if (freq <= 220.0)
+                {
+                    bassChroma[static_cast<size_t> (pc)] += power;
+                    totalBassEnergy += power;
+                }
             }
 
             pos += kHopSize;
         }
         while (pos + kFftSize <= segLen);
 
+        if (totalHarmonicEnergy <= 1e-12 && totalBassEnergy <= 1e-12)
+            return result;
+
+        // Per-MIDI-note averaging + log compression removes high-octave bin count bias
+        std::array<double, 12> chroma {};
+        double maxMidiMean = 0.0;
+        std::array<double, 128> midiMean {};
+        for (size_t m = 33; m <= 96; ++m)
+        {
+            if (midiHitCount[m] > 0)
+            {
+                midiMean[m] = midiEnergySum[m] / static_cast<double> (midiHitCount[m]);
+                if (midiMean[m] > maxMidiMean)
+                    maxMidiMean = midiMean[m];
+            }
+        }
+
+        if (maxMidiMean > 1e-12)
+        {
+            for (size_t m = 33; m <= 96; ++m)
+            {
+                if (midiMean[m] > 0.0)
+                {
+                    const double normEnergy = midiMean[m] / maxMidiMean;
+                    const double compressed = std::log1p (10.0 * normEnergy);
+                    chroma[m % 12] += compressed;
+                }
+            }
+        }
+
         const double maxChroma = *std::max_element (chroma.begin(), chroma.end());
         if (maxChroma <= 1e-9)
             return result;
 
-        for (auto& c : chroma)
-            c /= maxChroma;
+        for (auto& v : chroma)
+            v /= maxChroma;
+
+        // Normalize bass chromagram and compute adaptive weight (0 for vocal/no-bass stems)
+        const double maxBass = *std::max_element (bassChroma.begin(), bassChroma.end());
+        const bool hasReliableBass = (maxBass > 1e-12) && (totalBassEnergy > totalHarmonicEnergy * 0.02);
+        if (hasReliableBass)
+        {
+            for (auto& b : bassChroma)
+                b /= maxBass;
+        }
 
         struct ScoredKey
         {
             int keyIndex;
+            double score;
             double corr;
         };
 
@@ -151,29 +225,39 @@ namespace CamShift
         {
             const auto& info = kKeys[i];
             const auto& profile = info.isMajor ? kMajorProfile : kMinorProfile;
-            scores[i] = { info.index, pearsonCorrelation (chroma, profile, info.pitchClass) };
+            const double corr = pearsonCorrelation (chroma, profile, info.pitchClass);
+
+            double finalScore = corr;
+            if (hasReliableBass)
+            {
+                const double bassRoot = bassChroma[static_cast<size_t> (info.pitchClass)];
+                const double bassFifth = bassChroma[static_cast<size_t> ((info.pitchClass + 7) % 12)];
+                const double bassScore = 0.70 * bassRoot + 0.30 * bassFifth;
+                finalScore = 0.78 * corr + 0.22 * bassScore;
+            }
+
+            scores[i] = { info.index, finalScore, corr };
         }
 
         std::sort (scores.begin(), scores.end(), [] (const ScoredKey& a, const ScoredKey& b)
         {
-            return a.corr > b.corr;
+            return a.score > b.score;
         });
 
-        // Confidence blends correlation strength with relative margin across the top 3
-        const double best = std::max (0.0, scores[0].corr);
+        const double best = std::max (0.0, scores[0].score);
         const double refSum = std::max (1e-6,
-            std::max (0.0, scores[0].corr)
-            + std::max (0.0, scores[1].corr)
-            + std::max (0.0, scores[2].corr));
+            std::max (0.0, scores[0].score)
+            + std::max (0.0, scores[1].score)
+            + std::max (0.0, scores[2].score));
 
         int prevConf = 99;
         for (size_t i = 0; i < 3; ++i)
         {
-            const double posCorr = std::max (0.0, scores[i].corr);
-            const double relative = posCorr / refSum;
-            const double scaled = (best > 0.0) ? (posCorr * 0.65 + relative * 0.90) : 0.0;
+            const double posScore = std::max (0.0, scores[i].score);
+            const double relative = posScore / refSum;
+            const double scaled = (best > 0.0) ? (posScore * 0.65 + relative * 0.90) : 0.0;
             int pct = std::clamp (static_cast<int> (std::round (scaled * 99.0)), 1, prevConf);
-            if (posCorr <= 1e-6)
+            if (posScore <= 1e-6)
                 pct = 1;
             prevConf = pct;
 

@@ -48,6 +48,42 @@ namespace
         return buf;
     }
 
+    juce::AudioBuffer<float> makeProgressionBuffer (double sampleRate,
+                                                    double secondsPerChord,
+                                                    const std::vector<std::vector<int>>& chords)
+    {
+        const int chordSamples = static_cast<int> (std::round (sampleRate * secondsPerChord));
+        const int totalSamples = chordSamples * static_cast<int> (chords.size());
+        juce::AudioBuffer<float> buf (2, totalSamples);
+        buf.clear();
+
+        constexpr double twoPi = 6.2831853071795864769;
+        for (size_t c = 0; c < chords.size(); ++c)
+        {
+            const auto& notes = chords[c];
+            const float gain = 0.5f / static_cast<float> (notes.size());
+            const int offset = static_cast<int> (c) * chordSamples;
+
+            for (int n = 0; n < chordSamples; ++n)
+            {
+                double s = 0.0;
+                const double t = static_cast<double> (n) / sampleRate;
+                for (size_t idx = 0; idx < notes.size(); ++idx)
+                {
+                    const int midi = notes[idx];
+                    const double weight = (idx == 0) ? 1.6 : 1.0; // Bass root slightly stronger
+                    const double freq = 440.0 * std::pow (2.0, (midi - 69) / 12.0);
+                    s += weight * std::sin (twoPi * freq * t);
+                    s += weight * 0.30 * std::sin (twoPi * (freq * 2.0) * t);
+                }
+                const float sample = static_cast<float> (s) * gain;
+                buf.setSample (0, offset + n, sample);
+                buf.setSample (1, offset + n, sample);
+            }
+        }
+        return buf;
+    }
+
     bool inTop3 (const CamShift::KeyDetectionResult& res, int expectedKeyIndex)
     {
         if (! res.valid)
@@ -107,7 +143,32 @@ int main()
     expect (fsMinRes.valid, "F# Min detection valid");
     expect (inTop3 (fsMinRes, CamShift::findKeyIndex (6, false)), "F# Min (11A) in Top 3");
 
-    // 4. Verify silence returns invalid
+    // 4. Verify Relative Minor vs Relative Major disambiguation (7A D Min vs 7B F Maj)
+    // D Minor progression: Dm -> Bb -> C -> Dm (bass D2=38, Bb1=34, C2=36, D2=38)
+    const auto dMinProg = makeProgressionBuffer (sr, 1.0, {
+        { 38, 50, 53, 57, 62 }, // Dm
+        { 34, 46, 50, 53, 58 }, // Bb
+        { 36, 48, 52, 55, 60 }, // C
+        { 38, 50, 53, 57, 62 }  // Dm
+    });
+    const auto dMinProgRes = CamShift::KeyDetector::analyze (dMinProg, sr, 0, dMinProg.getNumSamples());
+    expect (dMinProgRes.valid, "D Min progression valid");
+    expect (dMinProgRes.top3[0].keyIndex == CamShift::findKeyIndex (2, false),
+            "D Min progression ranks 7A (D Min) #1 over 7B (F Maj)");
+
+    // F Major progression: F -> C -> Dm -> F (bass F2=41, C2=36, D2=38, F2=41)
+    const auto fMajProg = makeProgressionBuffer (sr, 1.0, {
+        { 41, 53, 57, 60, 65 }, // F
+        { 36, 48, 52, 55, 60 }, // C
+        { 38, 50, 53, 57, 62 }, // Dm
+        { 41, 53, 57, 60, 65 }  // F
+    });
+    const auto fMajProgRes = CamShift::KeyDetector::analyze (fMajProg, sr, 0, fMajProg.getNumSamples());
+    expect (fMajProgRes.valid, "F Maj progression valid");
+    expect (fMajProgRes.top3[0].keyIndex == CamShift::findKeyIndex (5, true),
+            "F Maj progression ranks 7B (F Maj) #1 over 7A (D Min)");
+
+    // 5. Verify silence returns invalid
     juce::AudioBuffer<float> silent (2, 16384);
     silent.clear();
     const auto silentRes = CamShift::KeyDetector::analyze (silent, sr, 0, silent.getNumSamples());
